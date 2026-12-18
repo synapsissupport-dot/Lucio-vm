@@ -1,10 +1,10 @@
-# fly.toml app configuration file generated for lucio-vm on 2026-12-18T18:35:46Z
+# fly.toml app configuration file generated for lucio-vm on 2026-12-18T18:59:50Z
 #
 # See https://docs.fly.io/reference/configuration for information about how to use this file.
 #
 
 app = 'lucio-vm'
-primary_region = 'iad'
+primary_region = 'fra'
 
 [build]
 [http_service]
