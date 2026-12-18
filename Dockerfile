@@ -7,6 +7,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
+    git \
     python3 \
     python3-pip \
     python3-venv \
@@ -14,24 +15,33 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Repo root contains the source files directly (no nested lucio-vm/ subfolder)
-COPY lucio_vm.mjs lucio_cli.mjs lucio_hardsurface.mjs build_rust_ak47_v2.mjs \
-     lucio_sdf_fast.cpp lucio_render_hq.py lucio_ref_diff.py lucio_paint.py \
-     lucio_uv_guide.py lucio_project_paint.py paint_pbr_hd.py README.md \
-     ./lucio-vm/
+# Copy repo files if the builder has a real context; otherwise fall back to GitHub.
+# Replace <YOUR_GITHUB_ORG>/<YOUR_REPO> if your repo URL differs.
+COPY . /tmp/ctx/
+RUN mkdir -p /app/lucio-vm && \
+    if [ -f /tmp/ctx/paint_pbr_hd.py ]; then \
+      cp -r /tmp/ctx/. /app/lucio-vm/; \
+    elif [ -d /tmp/ctx/lucio-vm ]; then \
+      cp -r /tmp/ctx/lucio-vm/. /app/lucio-vm/; \
+    elif [ -d /tmp/ctx/lucio_vm_v2 ]; then \
+      cp -r /tmp/ctx/lucio_vm_v2/. /app/lucio-vm/; \
+    else \
+      git clone --depth 1 https://github.com/YOUR_ORG/lucio-vm.git /app/lucio-vm; \
+    fi
 
 RUN g++ -O3 -std=c++17 -pthread \
-    ./lucio-vm/lucio_sdf_fast.cpp \
+    /app/lucio-vm/lucio_sdf_fast.cpp \
     -o /usr/local/bin/lucio_sdf_fast
 
-COPY requirements.txt* ./
 RUN python3 -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
-    && if [ -f requirements.txt ]; then /opt/venv/bin/pip install --no-cache-dir -r requirements.txt; fi
+    && if [ -f /app/lucio-vm/requirements.txt ]; then \
+         /opt/venv/bin/pip install --no-cache-dir -r /app/lucio-vm/requirements.txt; \
+       fi
 
-COPY package*.json ./
-RUN if [ -f package.json ]; then npm ci --omit=dev; fi
-COPY server.mjs* ./
+RUN if [ -f /app/lucio-vm/package.json ]; then \
+      cd /app/lucio-vm && npm ci --omit=dev; \
+    fi
 
 # --- Runtime stage ---
 FROM node:22-bookworm-slim AS runner
@@ -51,14 +61,11 @@ WORKDIR /app
 
 COPY --from=builder /usr/local/bin/lucio_sdf_fast /usr/local/bin/lucio_sdf_fast
 COPY --from=builder /opt/venv /opt/venv
-COPY --from=builder /app/lucio-vm ./lucio-vm
-COPY --from=builder /app/node_modules* ./node_modules/
-COPY --from=builder /app/package*.json ./
-COPY --from=builder /app/server.mjs* ./
+COPY --from=builder /app/lucio-vm /app/lucio-vm
 
 RUN useradd -m -u 10001 mcpuser && chown -R mcpuser:mcpuser /app
 USER mcpuser
 
 EXPOSE 8080
 
-CMD ["node", "server.mjs"]
+CMD ["node", "/app/lucio-vm/server.mjs"]
