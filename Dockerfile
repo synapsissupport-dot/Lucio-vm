@@ -16,22 +16,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 # Copy repo files if the builder has a real context; otherwise fall back to GitHub.
-# Replace <YOUR_GITHUB_ORG>/<YOUR_REPO> if your repo URL differs.
 COPY . /tmp/ctx/
 RUN mkdir -p /app/lucio-vm && \
-    if [ -f /tmp/ctx/paint_pbr_hd.py ]; then \
+    echo "=== Build context contents ===" && ls -la /tmp/ctx && \
+    if [ -f /tmp/ctx/lucio_sdf_fast.cpp ] || [ -f /tmp/ctx/paint_pbr_hd.py ] || [ -f /tmp/ctx/server.mjs ]; then \
       cp -r /tmp/ctx/. /app/lucio-vm/; \
+    elif [ -d /tmp/ctx/Lucio-vm ]; then \
+      cp -r /tmp/ctx/Lucio-vm/. /app/lucio-vm/; \
     elif [ -d /tmp/ctx/lucio-vm ]; then \
       cp -r /tmp/ctx/lucio-vm/. /app/lucio-vm/; \
     elif [ -d /tmp/ctx/lucio_vm_v2 ]; then \
       cp -r /tmp/ctx/lucio_vm_v2/. /app/lucio-vm/; \
     else \
-      git clone --depth 1 https://github.com/YOUR_ORG/lucio-vm.git /app/lucio-vm; \
+      git clone --depth 1 https://github.com/synapsissupport-dot/Lucio-vm.git /app/lucio-vm; \
     fi
 
-RUN g++ -O3 -std=c++17 -pthread \
-    /app/lucio-vm/lucio_sdf_fast.cpp \
-    -o /usr/local/bin/lucio_sdf_fast
+RUN test -f /app/lucio-vm/lucio_sdf_fast.cpp || \
+    (echo "ERROR: lucio_sdf_fast.cpp not found in /app/lucio-vm" && ls -la /app/lucio-vm && exit 1) && \
+    g++ -O3 -std=c++17 -pthread \
+      /app/lucio-vm/lucio_sdf_fast.cpp \
+      -o /usr/local/bin/lucio_sdf_fast
 
 RUN python3 -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
@@ -40,7 +44,8 @@ RUN python3 -m venv /opt/venv \
        fi
 
 RUN if [ -f /app/lucio-vm/package.json ]; then \
-      cd /app/lucio-vm && npm ci --omit=dev; \
+      cd /app/lucio-vm && \
+      if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev; fi; \
     fi
 
 # --- Runtime stage ---
