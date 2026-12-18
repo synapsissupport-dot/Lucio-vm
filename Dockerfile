@@ -15,11 +15,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Copy repo files if the builder has a real context; otherwise fall back to GitHub.
 COPY . /tmp/ctx/
 RUN mkdir -p /app/lucio-vm && \
-    echo "=== Build context contents ===" && ls -la /tmp/ctx && \
-    if [ -f /tmp/ctx/lucio_sdf_fast.cpp ] || [ -f /tmp/ctx/paint_pbr_hd.py ] || [ -f /tmp/ctx/server.mjs ]; then \
+    if [ -f /tmp/ctx/lucio_vm_v2.zip ]; then \
+      mkdir -p /tmp/extracted && \
+      python3 -m zipfile -e /tmp/ctx/lucio_vm_v2.zip /tmp/extracted && \
+      FOUND="$(find /tmp/extracted -type f \( -name 'lucio_sdf_fast.cpp' -o -name 'server.mjs' \) | head -n 1)" && \
+      if [ -n "$FOUND" ]; then \
+        cp -r "$(dirname "$FOUND")"/. /app/lucio-vm/; \
+      else \
+        cp -r /tmp/extracted/. /app/lucio-vm/; \
+      fi; \
+    elif [ -f /tmp/ctx/lucio_sdf_fast.cpp ] || [ -f /tmp/ctx/paint_pbr_hd.py ] || [ -f /tmp/ctx/server.mjs ]; then \
       cp -r /tmp/ctx/. /app/lucio-vm/; \
     elif [ -d /tmp/ctx/Lucio-vm ]; then \
       cp -r /tmp/ctx/Lucio-vm/. /app/lucio-vm/; \
@@ -32,7 +39,7 @@ RUN mkdir -p /app/lucio-vm && \
     fi
 
 RUN test -f /app/lucio-vm/lucio_sdf_fast.cpp || \
-    (echo "ERROR: lucio_sdf_fast.cpp not found in /app/lucio-vm" && ls -la /app/lucio-vm && exit 1) && \
+    (echo "ERROR: lucio_sdf_fast.cpp not found in /app/lucio-vm" && find /app/lucio-vm -maxdepth 3 && exit 1) && \
     g++ -O3 -std=c++17 -pthread \
       /app/lucio-vm/lucio_sdf_fast.cpp \
       -o /usr/local/bin/lucio_sdf_fast
