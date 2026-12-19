@@ -13,6 +13,65 @@ const CLI = path.join(__dirname, "lucio_cli.mjs");
 const SDF_BIN = path.join(__dirname, "lucio_sdf_fast");
 const PORT = Number(process.env.PORT || 8080);
 
+const JOBS_DIR = path.join(os.tmpdir(), "lucio-jobs");
+const JOB_TTL_MS = 60 * 60 * 1000; // keep outputs for 1 hour
+const MAX_JOBS = 100;
+
+fs.mkdirSync(JOBS_DIR, { recursive: true });
+
+function cleanupOldJobs() {
+  try {
+    const now = Date.now();
+    const entries = fs
+      .readdirSync(JOBS_DIR, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => {
+        const dir = path.join(JOBS_DIR, d.name);
+        const mtime = fs.statSync(dir).mtimeMs;
+        return { name: d.name, dir, mtime };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+
+    entries.forEach((entry, idx) => {
+      if (now - entry.mtime > JOB_TTL_MS || idx >= MAX_JOBS) {
+        fs.rmSync(entry.dir, { recursive: true, force: true });
+      }
+    });
+  } catch {
+    // non-fatal cleanup error
+  }
+}
+
+setInterval(cleanupOldJobs, 10 * 60 * 1000).unref();
+
+function getBaseUrl(req) {
+  if (process.env.PUBLIC_URL) {
+    return process.env.PUBLIC_URL.replace(/\/+$/, "");
+  }
+  const proto = String(req.headers["x-forwarded-proto"] || "http").split(",")[0].trim();
+  const host = String(
+    req.headers["x-forwarded-host"] || req.headers.host || `localhost:${PORT}`
+  )
+    .split(",")[0]
+    .trim();
+  return `${proto}://${host}`;
+}
+
+function createJobDir() {
+  cleanupOldJobs();
+  const jobId = crypto.randomBytes(12).toString("hex");
+  const jobDir = path.join(JOBS_DIR, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+  return { jobId, jobDir };
+}
+
+const MIME_BY_EXT = {
+  ".glb": { type: "model/gltf-binary", disposition: "attachment" },
+  ".stl": { type: "model/stl", disposition: "attachment" },
+  ".obj": { type: "text/plain; charset=utf-8", disposition: "attachment" },
+  ".png": { type: "image/png", disposition: "inline" },
+};
+
 const TOOLS = [
   {
     name: "lucio_status",
@@ -27,7 +86,7 @@ const TOOLS = [
   {
     name: "lucio_build_scene",
     description:
-      "Build a procedural 3D scene JSON spec with lucio_cli.mjs. Returns the geometry report, plus optional 4-view preview and custom-orbit compare PNG images. Set includeModelBase64 to true only if you need the raw GLB/STL/OBJ bytes.",
+      "Build a procedural 3D scene JSON spec with lucio_cli.mjs. Returns the geometry report, direct download/view URLs for the model and rendered PNGs, plus inline preview/compare images. Set includeModelBase64 to true only if you need the raw GLB/STL/OBJ bytes.",
     inputSchema: {
       type: "object",
       required: ["scene"],
@@ -132,21 +191,26 @@ function readJSONBody(req, limitBytes = 20 * 1024 * 1024) {
   });
 }
 
-async function runBuild(params) {
+async function runBuild(params, baseUrl) {
   if (!params || !params.scene || typeof params.scene !== "object") {
     throw new Error("Missing 'scene' object");
   }
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lucio-"));
+  const { jobId, jobDir } = createJobDir();
+  const scenePath = path.join(jobDir, "scene.json");
+  let succeeded = false;
+
   try {
-    const scenePath = path.join(tmpDir, "scene.json");
     fs.writeFileSync(scenePath, JSON.stringify(params.scene));
 
     const format = ["glb", "stl", "obj"].includes(params.format) ? params.format : "glb";
-    const outPath = path.join(tmpDir, `model.${format}`);
+    const modelFile = `model.${format}`;
+    const outPath = path.join(jobDir, modelFile);
     const args = [CLI, scenePath, "--out", outPath, "--tex", String(params.tex ?? 512)];
 
-    const previewPath = params.preview ? path.join(tmpDir, "preview.png") : null;
-    const comparePath = params.compare ? path.join(tmpDir, "compare.png") : null;
+    const wantPreview = params.preview !== false;
+    const wantCompare = Boolean(params.compare);
+    const previewPath = wantPreview ? path.join(jobDir, "preview.png") : null;
+    const comparePath = wantCompare ? path.join(jobDir, "compare.png") : null;
 
     if (previewPath) args.push("--preview", previewPath);
     if (comparePath) {
@@ -166,38 +230,50 @@ async function runBuild(params) {
     });
 
     const report = JSON.parse(stdout);
-    const result = { report, format };
+    const result = { jobId, report, format };
 
     if (fs.existsSync(outPath)) {
       const buf = fs.readFileSync(outPath);
       result.modelBytes = buf.byteLength;
+      if (baseUrl) result.modelUrl = `${baseUrl}/files/${jobId}/${modelFile}`;
       if (params.includeModelBase64) {
         result.modelBase64 = buf.toString("base64");
       }
     }
     if (previewPath && fs.existsSync(previewPath)) {
+      result.previewBytes = fs.statSync(previewPath).size;
+      if (baseUrl) result.previewUrl = `${baseUrl}/files/${jobId}/preview.png`;
       result.previewBase64 = fs.readFileSync(previewPath).toString("base64");
     }
     if (comparePath && fs.existsSync(comparePath)) {
+      result.compareBytes = fs.statSync(comparePath).size;
+      if (baseUrl) result.compareUrl = `${baseUrl}/files/${jobId}/compare.png`;
       result.compareBase64 = fs.readFileSync(comparePath).toString("base64");
     }
+
+    succeeded = true;
     return result;
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(scenePath, { force: true });
+    if (!succeeded) {
+      fs.rmSync(jobDir, { recursive: true, force: true });
+    }
   }
 }
 
-async function runUVGuide(params) {
+async function runUVGuide(params, baseUrl) {
   if (!params?.scene || typeof params.scene !== "object") {
     throw new Error("Missing 'scene' object");
   }
   if (!params.partName || typeof params.partName !== "string") {
     throw new Error("Missing 'partName' string");
   }
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lucio-uv-"));
+  const { jobId, jobDir } = createJobDir();
+  const scenePath = path.join(jobDir, "scene.json");
+  const uvOut = path.join(jobDir, "uv_guide.png");
+  let succeeded = false;
+
   try {
-    const scenePath = path.join(tmpDir, "scene.json");
-    const uvOut = path.join(tmpDir, "uv_guide.png");
     fs.writeFileSync(scenePath, JSON.stringify(params.scene));
 
     const { stdout } = await execFileAsync(
@@ -218,16 +294,23 @@ async function runUVGuide(params) {
     if (!fs.existsSync(uvOut)) {
       throw new Error("UV guide PNG was not generated");
     }
+
+    succeeded = true;
     return {
+      jobId,
       log: stdout.trim(),
+      uvUrl: baseUrl ? `${baseUrl}/files/${jobId}/uv_guide.png` : undefined,
       uvBase64: fs.readFileSync(uvOut).toString("base64"),
     };
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(scenePath, { force: true });
+    if (!succeeded) {
+      fs.rmSync(jobDir, { recursive: true, force: true });
+    }
   }
 }
 
-async function handleToolCall(name, args = {}) {
+async function handleToolCall(name, args = {}, baseUrl = "") {
   if (name === "lucio_status") {
     const files = fs.readdirSync(__dirname).filter((f) => /\.(mjs|py|cpp)$/.test(f));
     return {
@@ -250,22 +333,19 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === "lucio_build_scene") {
-    const res = await runBuild({ preview: true, ...args });
-    const content = [
-      {
-        type: "text",
-        text: JSON.stringify(
-          {
-            report: res.report,
-            format: res.format,
-            modelBytes: res.modelBytes,
-            ...(res.modelBase64 ? { modelBase64: res.modelBase64 } : {}),
-          },
-          null,
-          2
-        ),
-      },
-    ];
+    const res = await runBuild({ preview: true, ...args }, baseUrl);
+    const payload = {
+      jobId: res.jobId,
+      report: res.report,
+      format: res.format,
+      modelBytes: res.modelBytes,
+      ...(res.modelUrl ? { modelUrl: res.modelUrl } : {}),
+      ...(res.previewUrl ? { previewUrl: res.previewUrl } : {}),
+      ...(res.compareUrl ? { compareUrl: res.compareUrl } : {}),
+      ...(res.modelBase64 ? { modelBase64: res.modelBase64 } : {}),
+    };
+
+    const content = [{ type: "text", text: JSON.stringify(payload, null, 2) }];
     if (res.previewBase64) {
       content.push({ type: "image", data: res.previewBase64, mimeType: "image/png" });
     }
@@ -276,10 +356,12 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === "lucio_uv_guide") {
-    const res = await runUVGuide(args);
+    const res = await runUVGuide(args, baseUrl);
+    const textLines = [res.log || `UV guide generated for ${args.partName}`];
+    if (res.uvUrl) textLines.push(`URL: ${res.uvUrl}`);
     return {
       content: [
-        { type: "text", text: res.log || `UV guide generated for ${args.partName}` },
+        { type: "text", text: textLines.join("\n") },
         { type: "image", data: res.uvBase64, mimeType: "image/png" },
       ],
     };
@@ -288,7 +370,7 @@ async function handleToolCall(name, args = {}) {
   throw new Error(`Unknown tool: ${name}`);
 }
 
-async function handleRPC(msg) {
+async function handleRPC(msg, baseUrl) {
   if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") {
     return {
       jsonrpc: "2.0",
@@ -328,7 +410,7 @@ async function handleRPC(msg) {
 
     if (method === "tools/call") {
       try {
-        const out = await handleToolCall(params?.name, params?.arguments || {});
+        const out = await handleToolCall(params?.name, params?.arguments || {}, baseUrl);
         return { jsonrpc: "2.0", id, result: out };
       } catch (toolErr) {
         return {
@@ -358,8 +440,35 @@ async function handleRPC(msg) {
   }
 }
 
+function serveJobFile(req, res, jobId, filename) {
+  if (!/^[a-f0-9]{16,32}$/i.test(jobId) || !/^[\w.-]+\.(glb|stl|obj|png)$/i.test(filename)) {
+    return sendJSON(res, 400, { error: "Invalid file path" });
+  }
+  const filePath = path.join(JOBS_DIR, jobId, filename);
+  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    return sendJSON(res, 404, { error: "File not found or expired" });
+  }
+  const ext = path.extname(filename).toLowerCase();
+  const meta = MIME_BY_EXT[ext] || { type: "application/octet-stream", disposition: "attachment" };
+  const stat = fs.statSync(filePath);
+
+  setCORS(res);
+  res.writeHead(200, {
+    "Content-Type": meta.type,
+    "Content-Length": stat.size,
+    "Content-Disposition": `${meta.disposition}; filename="${filename}"`,
+    "Cache-Control": "public, max-age=3600",
+  });
+  if (req.method === "HEAD") {
+    res.end();
+    return;
+  }
+  fs.createReadStream(filePath).pipe(res);
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  const baseUrl = getBaseUrl(req);
 
   if (req.method === "OPTIONS") {
     setCORS(res);
@@ -373,8 +482,14 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       service: "lucio-vm",
       mcp: "/mcp",
+      filesRoute: "/files/:jobId/:filename",
       sdfBinary: fs.existsSync(SDF_BIN),
     });
+  }
+
+  const fileMatch = url.pathname.match(/^\/files\/([^/]+)\/([^/]+)$/);
+  if (fileMatch && (req.method === "GET" || req.method === "HEAD")) {
+    return serveJobFile(req, res, fileMatch[1], fileMatch[2]);
   }
 
   if (url.pathname === "/mcp") {
@@ -407,7 +522,7 @@ const server = http.createServer(async (req, res) => {
       const sessionId = req.headers["mcp-session-id"] || crypto.randomUUID();
 
       if (Array.isArray(body)) {
-        const responses = (await Promise.all(body.map(handleRPC))).filter(Boolean);
+        const responses = (await Promise.all(body.map((m) => handleRPC(m, baseUrl)))).filter(Boolean);
         if (responses.length === 0) {
           setCORS(res);
           res.writeHead(202, { "Mcp-Session-Id": sessionId });
@@ -417,7 +532,7 @@ const server = http.createServer(async (req, res) => {
         return sendJSON(res, 200, responses, { "Mcp-Session-Id": sessionId });
       }
 
-      const response = await handleRPC(body);
+      const response = await handleRPC(body, baseUrl);
       if (!response) {
         setCORS(res);
         res.writeHead(202, { "Mcp-Session-Id": sessionId });
@@ -431,7 +546,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "POST" && url.pathname === "/build") {
     try {
       const body = await readJSONBody(req);
-      const resData = await runBuild({ includeModelBase64: true, ...body });
+      const resData = await runBuild({ includeModelBase64: true, ...body }, baseUrl);
       return sendJSON(res, 200, resData);
     } catch (err) {
       return sendJSON(res, 500, { error: err.message || String(err) });
